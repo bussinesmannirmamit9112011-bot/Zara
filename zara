@@ -1,0 +1,233 @@
+package com.amit.zara
+
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.hardware.camera2.CameraManager
+import android.media.AudioManager
+import android.media.MediaPlayer
+import android.net.Uri
+import android.os.BatteryManager
+import android.os.Bundle
+import android.provider.AlarmClock
+import android.provider.MediaStore
+import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.webkit.JavascriptInterface
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Locale
+import kotlin.concurrent.thread
+
+class MainActivity : Activity() {
+    private lateinit var web: WebView
+    private var tts: TextToSpeech? = null
+    private var sr: SpeechRecognizer? = null
+    private var mediaPlayer: MediaPlayer? = null
+
+    // Add your own ElevenLabs credentials locally. Never publish API keys in an APK or Git repo.
+    private val elevenLabsApiKey = "f960a0204dace943156ffedaeda04b017223543a82051e5a9ba7c405738b0100"
+    private val elevenLabsVoiceId = "30oZto9lqtw3UoTbyuYO"
+
+    override fun onCreate(b: Bundle?) {
+        super.onCreate(b)
+        web = WebView(this)
+        setContentView(web)
+        web.settings.javaScriptEnabled = true
+        web.settings.domStorageEnabled = true
+        web.settings.mediaPlaybackRequiresUserGesture = false
+        web.webViewClient = WebViewClient()
+        web.addJavascriptInterface(Bridge(), "Zara")
+        web.loadUrl("file:///android_asset/index.html")
+
+        tts = TextToSpeech(this) {
+            if (it == TextToSpeech.SUCCESS) tts?.language = Locale("hi", "IN")
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+        }
+    }
+
+    inner class Bridge {
+        @JavascriptInterface fun speak(t: String) {
+            if (t.isNotBlank()) speakWithElevenLabs(t)
+        }
+        @JavascriptInterface fun listen() { runOnUiThread { startListen() } }
+        @JavascriptInterface fun run(c: String, a: String, b: String): String =
+            try { exec(c, a, b) } catch (_: Exception) { "नहीं हो पाया" }
+    }
+
+    private fun fallbackSpeak(t: String) {
+        runOnUiThread { tts?.speak(t, TextToSpeech.QUEUE_FLUSH, null, "zara") }
+    }
+
+    private fun speakWithElevenLabs(text: String) {
+        if (elevenLabsApiKey.isBlank() || elevenLabsVoiceId.isBlank()) {
+            fallbackSpeak(text)
+            return
+        }
+        thread {
+            var conn: HttpURLConnection? = null
+            try {
+                val endpoint = URL("https://api.elevenlabs.io/v1/text-to-speech/$elevenLabsVoiceId")
+                conn = (endpoint.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 10000
+                    readTimeout = 15000
+                    doOutput = true
+                    setRequestProperty("xi-api-key", elevenLabsApiKey)
+                    setRequestProperty("Content-Type", "application/json")
+                    setRequestProperty("Accept", "audio/mpeg")
+                }
+                val payload = org.json.JSONObject().apply {
+                    put("text", text)
+                    put("model_id", "eleven_multilingual_v2")
+                }.toString()
+                conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+
+                if (conn.responseCode == HttpURLConnection.HTTP_OK) {
+                    val tempFile = File(cacheDir, "zara_tts.mp3")
+                    conn.inputStream.use { input ->
+                        FileOutputStream(tempFile).use { output -> input.copyTo(output) }
+                    }
+                    runOnUiThread {
+                        try {
+                            mediaPlayer?.release()
+                            mediaPlayer = MediaPlayer().apply {
+                                setDataSource(tempFile.absolutePath)
+                                setOnPreparedListener { start() }
+                                setOnCompletionListener {
+                                    it.release()
+                                    if (mediaPlayer === it) mediaPlayer = null
+                                }
+                                setOnErrorListener { mp, _, _ ->
+                                    mp.release()
+                                    if (mediaPlayer === mp) mediaPlayer = null
+                                    fallbackSpeak(text)
+                                    true
+                                }
+                                prepareAsync()
+                            }
+                        } catch (_: Exception) { fallbackSpeak(text) }
+                    }
+                } else fallbackSpeak(text)
+            } catch (_: Exception) {
+                fallbackSpeak(text)
+            } finally { conn?.disconnect() }
+        }
+    }
+
+    override fun onDestroy() {
+        mediaPlayer?.release()
+        mediaPlayer = null
+        sr?.destroy()
+        tts?.shutdown()
+        web.removeJavascriptInterface("Zara")
+        web.destroy()
+        super.onDestroy()
+    }
+
+    fun js(s: String) { runOnUiThread { web.evaluateJavascript(s, null) } }
+    fun go(i: Intent): String {
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        startActivity(i)
+        return "ठीक है"
+    }
+
+    fun exec(c: String, a: String, b: String): String = when (c) {
+        "call" -> go(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$a")))
+        "sms" -> go(Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:$a")).putExtra("sms_body", b))
+        "whatsapp" -> go(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/$a?text=${Uri.encode(b)}")))
+        "alarm" -> go(Intent(AlarmClock.ACTION_SET_ALARM)
+            .putExtra(AlarmClock.EXTRA_HOUR, a.toInt())
+            .putExtra(AlarmClock.EXTRA_MINUTES, b.toInt())
+            .putExtra(AlarmClock.EXTRA_SKIP_UI, true))
+        "timer" -> go(Intent(AlarmClock.ACTION_SET_TIMER)
+            .putExtra(AlarmClock.EXTRA_LENGTH, a.toInt())
+            .putExtra(AlarmClock.EXTRA_SKIP_UI, true))
+        "app" -> openApp(a)
+        "torch" -> torch(a == "on")
+        "search" -> go(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=${Uri.encode(a)}")))
+        "youtube" -> go(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(a)}")))
+        "navigate" -> go(Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=${Uri.encode(a)}")))
+        "camera" -> go(Intent(MediaStore.ACTION_IMAGE_CAPTURE))
+        "settings" -> go(Intent(when (a) {
+            "wifi" -> Settings.ACTION_WIFI_SETTINGS
+            "bluetooth" -> Settings.ACTION_BLUETOOTH_SETTINGS
+            "display" -> Settings.ACTION_DISPLAY_SETTINGS
+            "sound" -> Settings.ACTION_SOUND_SETTINGS
+            "airplane" -> Settings.ACTION_AIRPLANE_MODE_SETTINGS
+            "location" -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
+            else -> Settings.ACTION_SETTINGS
+        }))
+        "volume" -> vol(a == "up")
+        "battery" -> battery()
+        else -> "यह काम अभी नहीं आता"
+    }
+
+    private fun openApp(name: String): String {
+        val pm = packageManager
+        val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val hit = pm.queryIntentActivities(launcher, 0).firstOrNull {
+            it.loadLabel(pm).toString().contains(name, ignoreCase = true)
+        } ?: return "$name नहीं मिला"
+        val intent = pm.getLaunchIntentForPackage(hit.activityInfo.packageName) ?: return "नहीं खुला"
+        return go(intent)
+    }
+
+    private fun torch(on: Boolean): String {
+        val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val cameraId = cm.cameraIdList.firstOrNull() ?: return "कैमरा उपलब्ध नहीं"
+        cm.setTorchMode(cameraId, on)
+        return if (on) "टॉर्च चालू" else "टॉर्च बंद"
+    }
+
+    private fun vol(up: Boolean): String {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+            if (up) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER,
+            AudioManager.FLAG_SHOW_UI)
+        return "ठीक है"
+    }
+
+    private fun battery(): String {
+        val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+        return "बैटरी ${bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)} प्रतिशत है"
+    }
+
+    private fun startListen() {
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            js("onHeard('')")
+            return
+        }
+        sr?.destroy()
+        sr = SpeechRecognizer.createSpeechRecognizer(this)
+        sr?.setRecognitionListener(object : RecognitionListener {
+            override fun onResults(r: Bundle?) {
+                val spoken = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
+                js("onHeard(${org.json.JSONObject.quote(spoken)})")
+            }
+            override fun onError(e: Int) { js("onHeard('')") }
+            override fun onReadyForSpeech(p: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(v: Float) {}
+            override fun onBufferReceived(b: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onPartialResults(p: Bundle?) {}
+            override fun onEvent(t: Int, p: Bundle?) {}
+        })
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+        sr?.startListening(intent)
+    }
+}
